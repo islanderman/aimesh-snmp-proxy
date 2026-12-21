@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
 ### Fixed
 
 - `per_node` mode: a node that moves to a new IP address is polled there. Before, its session kept
