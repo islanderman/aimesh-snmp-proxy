@@ -13,6 +13,7 @@ from aimesh_snmp_proxy.collector.backoff import (
     PROBE_INTERVAL_S,
     Gate,
     Latch,
+    LockoutStore,
     Outcome,
     SystemClock,
 )
@@ -847,6 +848,391 @@ def test_login_false_override_skips_the_node_session(mock_router, make_collector
             return node_router
 
     assert run(scenario()).seen == []
+
+
+# --- per_node: a node whose IP changes ----------------------------------------------
+
+OLD_IP, NEW_IP = "192.168.50.110", "192.168.50.104"  # a pool address, then reserved
+
+
+def node_at(fixture, ip):
+    """``fixture`` with NODE listed at ``ip``: the root's next AiMesh list."""
+    for node in fixture["pages"]["ajax_onboarding.asp"]["get_cfg_clientlist"][0]:
+        if node["mac"].lower() == NODE:
+            node["ip"] = ip
+    return fixture
+
+
+def routed(pin, routers):
+    """A node target per node IP: each IP is one mock router on loopback."""
+
+    def node_target(node):
+        router = routers.get(node.ip)
+        if router is None:
+            return None
+        return Target(
+            f"node:{node.mac}",
+            router.host,
+            router.port,
+            "admin",
+            SecretStr(PASSWORD),
+            pin,
+        )
+
+    return node_target
+
+
+def test_a_node_whose_ip_changes_is_polled_at_the_new_one(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            await polled(collector)
+            node_at(root_router.fixture, NEW_IP)
+            await polled(collector)
+            target = collector._node_sessions[NODE].target
+            await collector.shutdown()
+            return old_router, new_router, target
+
+    old_router, new_router, target = run(scenario())
+    assert target.port == new_router.port
+    assert len(new_router.logins()) == 1
+    assert len(old_router.logins()) == 1  # the first poll's, and no more
+    assert old_router.tokens == set()  # logged out at the move
+
+
+def test_a_moving_node_logs_out_at_the_old_ip_before_it_logs_in_at_the_new_one(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            await polled(collector)
+            held = set(old_router.tokens)
+            old_router.delays["Logout.asp"] = 0.3  # a slow logout still comes first
+            live_at_login = []
+            login = new_router._login
+
+            def watched_login(body):
+                live_at_login.append(set(old_router.tokens))
+                return login(body)
+
+            new_router._login = watched_login
+            node_at(root_router.fixture, NEW_IP)
+            await collector.topology()
+            # Both of its jobs at once: the one that does not move skips its tick.
+            await asyncio.gather(
+                collector.detail_node(NODE), collector.netdev_node(NODE)
+            )
+            await collector.shutdown()
+            return old_router, held, live_at_login
+
+    old_router, held, live_at_login = run(scenario())
+    assert held  # the old session had a login to give up
+    assert live_at_login == [set()]  # one login at the new IP, after the logout
+    assert old_router.paths()[-1] == "/Logout.asp"
+
+
+def test_a_moved_node_keeps_its_guard_with_its_latch_and_login_count(
+    tmp_path, make_collector, pin, clock
+):
+    name, now = f"node:{NODE}", clock.time()
+    LockoutStore(tmp_path / "state" / LOCKOUT_FILE, kdf_n=2).put(
+        name, {"latch": "refused", "latched_at": now, "logins": [now - 60, now]}
+    )
+    leaf = replace(pin, exact=True)  # an IP-matched override pins the new IP
+    collector = make_collector(
+        SimpleNamespace(host="127.0.0.1", port=1),
+        settings=per_node(),
+        node_pin=pin,
+        overrides=Overrides([OverrideRule(NEW_IP, pin=leaf)]),
+    )
+    node = MeshNode(NODE, True, "node", 1, ip=OLD_IP)
+
+    async def scenario():
+        collector._nodes = {NODE: node}
+        await collector.detail_node(NODE)  # latched: the session dials nothing
+        guard = collector.node_guard(NODE)
+        collector._nodes = {NODE: replace(node, ip=NEW_IP)}
+        await collector.netdev_node(NODE)
+        await collector.shutdown()
+        return guard
+
+    guard = run(scenario())
+    target = collector._node_sessions[NODE].target
+    assert (target.host, target.pin) == (NEW_IP, leaf)
+    assert collector.node_guard(NODE) is guard
+    assert guard.latch is Latch.REFUSED  # an IP change clears no latch
+    assert len(guard._s.logins) == 2  # nor any login from the budget
+
+
+def test_a_node_session_is_kept_while_its_target_stays_the_same(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            sessions = []
+            for ip in (OLD_IP, OLD_IP, NEW_IP, NEW_IP, NEW_IP):
+                node_at(root_router.fixture, ip)
+                await polled(collector)
+                sessions.append(collector._node_sessions[NODE])
+            await collector.shutdown()
+            return old_router, new_router, sessions
+
+    old_router, new_router, sessions = run(scenario())
+    assert sessions[0] is sessions[1]  # same IP: same session, no new login
+    assert sessions[2].target.port == new_router.port
+    assert sessions[2] is sessions[3] is sessions[4]
+    assert (len(old_router.logins()), len(new_router.logins())) == (1, 1)
+
+
+def test_a_renewal_after_an_ip_change_ends_with_the_session_at_the_new_ip(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            await polled(collector)
+            node_at(root_router.fixture, NEW_IP)
+            await collector.topology()  # the new IP is known before any node job
+            await collector._renew_sessions(SecretStr(PASSWORD))  # SIGHUP's path
+            await polled(collector)
+            target = collector._node_sessions[NODE].target
+            await collector.shutdown()
+            return old_router, new_router, target
+
+    old_router, new_router, target = run(scenario())
+    assert target.port == new_router.port
+    assert (len(old_router.logins()), len(new_router.logins())) == (1, 1)
+    assert old_router.tokens == set()  # the renewal logged it out
+
+
+def test_a_network_backoff_at_the_old_ip_does_not_delay_the_new_one(
+    mock_router, make_collector, mesh3, pin, rng_high
+):
+    gone = SimpleNamespace(host="127.0.0.1", port=1)  # nothing answers there
+
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: gone, NEW_IP: new_router}),
+                rng=rng_high,
+            )
+            await polled(collector)
+            gate = collector.node_guard(NODE).gate()
+            node_at(root_router.fixture, NEW_IP)
+            await polled(collector)  # the clock stands still: inside that backoff
+            await collector.shutdown()
+            return new_router, collector, gate
+
+    new_router, collector, gate = run(scenario())
+    assert gate is Gate.BLOCKED  # the old IP never answered
+    assert len(new_router.logins()) == 1  # the new one is polled at once
+    assert collector.node_guard(NODE).gate() is Gate.OPEN
+
+
+@pytest.mark.parametrize("code", [7, 9], ids=["try-again", "another-login"])
+def test_a_wait_the_device_ordered_at_the_old_ip_still_holds_at_the_new_one(
+    mock_router, make_collector, mesh3, pin, code
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            old_router.login_error = code
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            await polled(collector)
+            guard = collector.node_guard(NODE)
+            until = guard.blocked_until
+            node_at(root_router.fixture, NEW_IP)
+            await polled(collector)
+            target = collector._node_sessions[NODE].target
+            await collector.shutdown()
+            return new_router, guard, until, target
+
+    new_router, guard, until, target = run(scenario())
+    assert target.port == new_router.port
+    assert new_router.seen == []  # the same device: the same wait
+    assert guard.blocked_until == until > 0
+
+
+def test_a_moving_node_holds_up_neither_the_root_nor_the_other_nodes(
+    mock_router, make_collector, mesh3, pin
+):
+    settings = CollectorSettings(mode="per_node", request_timeout_s=1)
+
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+            mock_router() as wired_router,
+        ):
+            routers = {OLD_IP: old_router, NEW_IP: new_router}
+            routers["192.168.50.102"] = wired_router  # WIRED, in mesh3
+            collector = make_collector(
+                root_router, settings=settings, node_target=routed(pin, routers)
+            )
+            await polled(collector)
+            # The old IP stopped answering: the logout ends at the request timeout.
+            old_router.delays["Logout.asp"] = 2
+            node_at(root_router.fixture, NEW_IP)
+            await collector.topology()
+            seen = len(root_router.seen), len(wired_router.seen)
+            move = asyncio.create_task(collector.detail_node(NODE))
+            await asyncio.sleep(0)
+            await collector.detail_node(WIRED)
+            await collector.metrics(NODE)
+            waited = not move.done()
+            served = len(root_router.seen) > seen[0], len(wired_router.seen) > seen[1]
+            await move
+            await collector.shutdown()
+            return new_router, waited, served
+
+    new_router, waited, served = run(scenario())
+    assert waited  # NODE was still moving when the root and WIRED were done
+    assert served == (True, True)  # and they were served, not skipped
+    assert len(new_router.logins()) == 1  # then the move ended
+
+
+def test_a_move_cut_short_by_shutdown_still_closes_the_old_session(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router, NEW_IP: new_router}),
+            )
+            await polled(collector)
+            old = collector._node_sessions[NODE]
+            old_router.delays["Logout.asp"] = 1
+            node_at(root_router.fixture, NEW_IP)
+            await collector.topology()
+            move = asyncio.create_task(collector.detail_node(NODE))
+            await wait_for(lambda: "/Logout.asp" in old_router.paths())
+            move.cancel()  # as the scheduler's drain does on SIGTERM
+            await asyncio.gather(move, return_exceptions=True)
+            await collector.shutdown()
+            return new_router, old
+
+    new_router, old = run(scenario())
+    assert old.closed
+    assert old.http.closed  # shutdown closed what the cut-short move left open
+    assert new_router.seen == []
+
+
+def test_a_node_that_loses_its_ip_keeps_its_session(
+    mock_router, make_collector, mesh3, pin
+):
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                node_target=routed(pin, {OLD_IP: old_router}),
+            )
+            await polled(collector)
+            first = collector._node_sessions[NODE]
+            node_at(root_router.fixture, "")
+            await polled(collector)
+            ip = collector.nodes[NODE].ip
+            kept = collector._node_sessions[NODE] is first
+            await collector.shutdown()
+            return old_router, ip, kept
+
+    old_router, ip, kept = run(scenario())
+    assert ip is None
+    assert kept  # no address, no target: the session it has stays
+    assert len(old_router.logins()) == 1
+
+
+def test_a_node_that_leaves_its_ip_matched_leaf_pin_warns_once_and_keeps_its_session(
+    mock_router, make_collector, mesh3, capture, write_file, old_node_cert, caplog
+):
+    # No node CA: past the IP that its override names, the node has no pin.
+    leaf = load_node_pin(write_file("node-moving.pem", old_node_cert.cert_pem, 0o644))
+    rules = Overrides(
+        [OverrideRule("127.0.0.1", pin=leaf), OverrideRule(WIRED, login=False)]
+    )
+
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, "127.0.0.1")) as root_router,
+            mock_router(capture("node-triband"), cert=old_node_cert) as node_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                overrides=rules,
+                node_port=node_router.port,
+            )
+            await polled(collector)
+            first = collector._node_sessions[NODE]
+            node_at(root_router.fixture, NEW_IP)
+            with caplog.at_level(logging.WARNING):
+                await polled(collector, times=2)
+            kept = collector._node_sessions[NODE] is first
+            await collector.shutdown()
+            return node_router, kept
+
+    node_router, kept = run(scenario())
+    assert caplog.text.count("no pinned certificate") == 1  # once, not every tick
+    assert kept  # no pin at the new IP, so no session there: the one it has stays
+    assert len(node_router.logins()) == 1
 
 
 # --- per_node with the node CA pin (asus.node_ca_file) ------------------------------

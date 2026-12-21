@@ -6,6 +6,12 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `per_node` mode: a node that moves to a new IP address is polled there. Before, its session kept
+  the old address until a restart. The old session logs out first, and the node keeps its login
+  budget and any latch; only a network backoff from the old address ends.
+
 ## [0.3.0] - 2026-11-15
 
 First public release. It continues the private 0.2.x line.
