@@ -52,6 +52,22 @@ else:
 """
 
 
+def fake_tar(banner: str) -> str:
+    """A tar whose --version prints BANNER, then more than a pipe holds. It logs every
+    call, -c writes nothing, and any other call runs the real tar."""
+    return f"""#!{sys.executable}
+import os, sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as log:
+    log.write("tar " + " ".join(args) + "\\n")
+if args == ["--version"]:
+    sys.stdout.write({banner!r} + "\\n" + "version text\\n" * 100_000)
+elif args[0] != "-cf":
+    os.execv({TAR!r}, [{TAR!r}, *args])
+"""
+
+
 def git(repo: Path, *args: str) -> str:
     env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     env.update(
@@ -128,6 +144,7 @@ def world(tmp_path: Path, repo: Path):
     w = World()
     w.proj, w.dep, w.dep_sha, w.head, w.lock = proj, dep, dep_sha, head, lock
     w.log, w.tmp, w.out = tmp_path / "uv.log", tmp_dir, tmp_path / "out"
+    w.stubs = stubs
 
     def run(
         *args: str, path: str | None = None, bash: str = BASH
@@ -206,6 +223,29 @@ def test_builds_a_complete_root_owned_bundle(world):
         assert member.mtime == EPOCH
         want = 0o755 if member.isdir() or member.name.endswith(".sh") else 0o644
         assert stat.S_IMODE(member.mode) == want, member.name
+
+
+@pytest.mark.parametrize(
+    ("banner", "owner"),
+    [
+        ("tar (GNU tar) 1.35", "--owner=root:0 --group=root:0"),
+        (
+            "bsdtar 3.7.4 - libarchive 3.7.4",
+            "--uid 0 --gid 0 --uname root --gname root",
+        ),
+    ],
+)
+def test_the_tar_flavor_picks_the_owner_flags(world, banner, owner):
+    # A --version longer than a pipe holds: grep -q quit on the match, tar hit the
+    # closed pipe, and pipefail took GNU tar for bsdtar.
+    stub = world.stubs / "tar"
+    stub.write_text(fake_tar(banner))
+    stub.chmod(0o755)
+    result = world.run("--out-dir", str(world.out))
+    assert result.returncode == 0, result.stderr
+    log = world.log.read_text().splitlines()
+    (create,) = [ln for ln in log if ln.startswith("tar -cf")]
+    assert owner in create
 
 
 def test_every_requirement_is_hash_pinned_and_the_git_dependency_is_a_wheel(world):
