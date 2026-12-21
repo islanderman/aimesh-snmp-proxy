@@ -348,6 +348,7 @@ class TargetGuard:
         self._password_fp = password_fp
         self._announced = False
         self.last_failure: Failure | None = None
+        self._blocked_by: Outcome | None = None  # what set the current block
         self._s = _State.load(store.get(name), clock.time())
         self._expire(clock.time())
         if self._s.latch is not None:
@@ -439,6 +440,23 @@ class TargetGuard:
         self._s.last_probe = self._clock.time()
         self._save()
 
+    def moved(self) -> None:
+        """The target answers at a new address: failures to reach the old one
+        say nothing about it, so a backoff set by network failures alone ends,
+        unless the device said try again since the last success. A latch, the
+        login budget, and every other wait stay.
+        """
+        s = self._s
+        if (
+            self._blocked_by is not Outcome.NETWORK  # None: set by an earlier run
+            or not s.network_failures
+            or s.try_again_failures
+        ):
+            return
+        s.network_failures, s.blocked_until = 0, 0.0
+        self._save()
+        _LOG.info("%s: new address; network backoff reset", self.name)
+
     def clear_latch(self, reason: str) -> None:
         """Operator reset (SIGHUP): drop the latch and any backoff."""
         if self._s.latch is not None or self._s.blocked_until:
@@ -506,6 +524,7 @@ class TargetGuard:
 
     def _block(self, now: float, until: float, failure: Failure) -> None:
         s = self._s
+        self._blocked_by = failure.outcome
         s.blocked_until = max(s.blocked_until, min(until, now + MAX_HOLD_S))
         self._save()
         _LOG.warning(

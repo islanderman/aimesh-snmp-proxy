@@ -301,6 +301,89 @@ def test_node_refusal_turns_the_node_off_for_24_h(store, clock, outcome):
     assert g.latch is None
 
 
+# --- a new address --------------------------------------------------------------
+
+
+def test_a_new_address_ends_a_network_backoff_and_its_escalation(
+    store, clock, rng_high, caplog
+):
+    g = guard(store, clock, rng_high)
+    g.before_login()
+    g.on_failure(Failure(Outcome.NETWORK))
+    clock.set_wall(g.blocked_until)
+    g.on_failure(Failure(Outcome.NETWORK))
+    assert g.gate() is Gate.BLOCKED
+    with caplog.at_level(logging.INFO):
+        g.moved()
+    assert g.gate() is Gate.OPEN
+    assert guard(store, clock).gate() is Gate.OPEN  # persisted
+    assert len(g._s.logins) == 1  # the login budget stays
+    assert "network backoff reset" in caplog.text
+    g.on_failure(Failure(Outcome.NETWORK))
+    assert g.blocked_until - clock.time() == 30  # the escalation starts over
+
+
+LATER = None  # a step: the wait so far runs out before the next failure
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        [Outcome.TRY_AGAIN],  # the device locked its logins
+        [Outcome.ANOTHER],  # another admin is logged in
+        [Outcome.BUDGET],  # our own six logins an hour
+        [Outcome.TOKEN_LOSS, Outcome.TOKEN_LOSS],  # its tokens keep dying
+        [Outcome.NETWORK, LATER, Outcome.ANOTHER],  # it answered, then refused
+        [Outcome.ANOTHER, Outcome.NETWORK],  # a concurrent job timed out
+        [Outcome.NETWORK, LATER, Outcome.ANOTHER, Outcome.NETWORK],
+        [Outcome.TRY_AGAIN, LATER, Outcome.NETWORK],  # its lockout may come back
+    ],
+    ids=[
+        "try-again",
+        "another-login",
+        "budget",
+        "token-losses",
+        "network-then-another",
+        "network-inside-another",
+        "network-inside-a-later-another",
+        "network-after-try-again",
+    ],
+)
+def test_a_new_address_keeps_a_wait_not_set_by_network_failures_alone(
+    store, clock, rng_high, steps
+):
+    g = guard(store, clock, rng_high)
+    for step in steps:
+        if step is LATER:
+            clock.set_wall(g.blocked_until)
+        else:
+            g.on_failure(Failure(step))
+    before = g._s.dump()
+    g.moved()
+    assert g._s.dump() == before
+    assert g.gate() is Gate.BLOCKED
+
+
+def test_a_new_address_never_clears_a_latch_or_the_login_budget(store, clock, rng_high):
+    g = TargetGuard(
+        "node:00:00:5e:00:53:02", store, clock=clock, rng=rng_high, node=True
+    )
+    g.before_login()
+    g.on_failure(Failure(Outcome.CREDENTIALS))  # refused: off for 24 h
+    g.on_failure(Failure(Outcome.NETWORK))  # a concurrent job's timeout
+    g.moved()
+    assert g.latch is Latch.REFUSED
+    assert g.gate() is Gate.LATCHED
+    assert len(g._s.logins) == 1
+
+
+def test_a_new_address_keeps_a_backoff_from_an_earlier_run(store, clock, rng_high):
+    guard(store, clock, rng_high).on_failure(Failure(Outcome.NETWORK))
+    restarted = guard(store, clock, rng_high)  # the failure's kind was not kept
+    restarted.moved()
+    assert restarted.gate() is Gate.BLOCKED
+
+
 # --- persistence edge cases -----------------------------------------------------
 
 
