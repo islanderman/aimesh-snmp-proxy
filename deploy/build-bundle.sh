@@ -227,13 +227,14 @@ main() {
 }
 
 make_archive() { # make_archive STAGE_PARENT DIRNAME: reproducible, root-owned
-  local parent=$1 dir=$2 file=$2.tar.gz list
+  local parent=$1 dir=$2 file=$2.tar.gz list tar_version
   local -a owner
   list=$WORK/files.list
   mkdir -p "$OUT_DIR"
   (cd "$parent" && find "$dir" | LC_ALL=C sort >"$list")
   # Owner and group root:0 by name and id; GNU tar takes NAME:ID, bsdtar sets each apart.
-  if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  tar_version=$(tar --version 2>/dev/null || true) # no pipe: grep -q races under pipefail
+  if [[ $tar_version == *'GNU tar'* ]]; then
     owner=(--owner=root:0 --group=root:0)
   else
     owner=(--uid 0 --gid 0 --uname root --gname root)
