@@ -267,6 +267,11 @@ def _own_units(session: RouterSession) -> dict[str, int]:
     return {band.value: unit for band, unit in wifi.items()}
 
 
+def _endpoint(target: Target) -> tuple[str, int, RouterPin]:
+    """Where a session dials and what it trusts; credentials renew apart."""
+    return target.host, target.port, target.pin
+
+
 NodeTargetFactory = Callable[[MeshNode], Target | None]
 Namer = Callable[..., dict[str, str]]  # (pairs, *, root_mac) -> {mac: sysName}
 
@@ -339,6 +344,7 @@ class Collector:
         self._standalone = False  # the nodes are the logged-in device alone
         self._details: dict[str, DeviceDetail] = {}
         self._node_sessions: dict[str, RouterSession] = {}
+        self._moving: dict[str, RouterSession] = {}  # node MAC: old session, retiring
         self._warned_unpinned: set[str] = set()
         self._renewing = False
         self._retire_timeout_s = 2 * self.settings.request_timeout_s
@@ -449,7 +455,7 @@ class Collector:
         """Persist counters and log out of every session (the SIGTERM path)."""
         if persist:
             self._save_counters()
-        sessions = [self.root, *self._node_sessions.values()]
+        sessions = [self.root, *self._node_sessions.values(), *self._moving.values()]
         await asyncio.gather(*(s.close() for s in sessions), return_exceptions=True)
 
     async def reload(self, reason: str) -> None:
@@ -490,12 +496,12 @@ class Collector:
         await self._guarded(self.root, self._detail_work)
 
     async def detail_node(self, mac: str) -> None:
-        session = self._node_session(mac)
+        session = await self._node_session(mac)
         if session is not None:
             await self._guarded(session, partial(self._detail_work, mac=mac))
 
     async def netdev_node(self, mac: str) -> None:
-        session = self._node_session(mac)
+        session = await self._node_session(mac)
         if session is not None:
             await self._guarded(session, partial(self._netdev_work, mac=mac))
 
@@ -794,18 +800,21 @@ class Collector:
                     f"{prefix}{mac}", interval, partial(job, mac), offset_s=offset
                 )
 
-    def _node_session(self, mac: str) -> RouterSession | None:
+    async def _node_session(self, mac: str) -> RouterSession | None:
+        """The node's session, at the target its current IP gives it."""
         node = self._nodes.get(mac)
         if node is None or node.role == "router" or not self.settings.per_node:
             return None
         rule = self._overrides.find(mac, node.ip)
         if rule is not None and not rule.login:
             return None
+        if mac in self._moving:
+            return None  # its old session is still logging out; this tick is skipped
         session = self._node_sessions.get(mac)
+        target = self._node_target(node)
+        if target is None:  # no IP or no pin now: the session it has (if any) stays
+            return session
         if session is None:
-            target = self._node_target(node)
-            if target is None:
-                return None
             guard = TargetGuard(
                 f"node:{mac}",
                 self._lockouts,
@@ -814,7 +823,32 @@ class Collector:
                 node=True,
             )
             session = self._node_sessions[mac] = self._session(target, guard)
+        # Not during a renewal: it retires this session itself; the next tick moves it.
+        elif _endpoint(target) != _endpoint(session.target) and not self._renewing:
+            session = await self._move_node_session(mac, session, target)
         return session
+
+    async def _move_node_session(
+        self, mac: str, old: RouterSession, target: Target
+    ) -> RouterSession:
+        """The node has a new IP: a new session, with the same guard.
+
+        Like :meth:`_renew_sessions`, for this node alone: its jobs pause while
+        the old session finishes and logs out (bounded), so the node never sees
+        two admin logins; the root's and other nodes' jobs go on meanwhile.
+        """
+        _LOG.info(
+            "%s: moved to %s (was %s); its session follows",
+            old.target.name,
+            target.host,
+            old.target.host,
+        )
+        self._node_sessions[mac] = self._session(target, old.guard)
+        self._moving[mac] = old
+        await old.retire(self._retire_timeout_s)
+        del self._moving[mac]  # a cancelled retire stays listed for shutdown to close
+        old.guard.moved()  # the target follows the node IP alone: a new address
+        return self._node_sessions[mac]  # a renewal meanwhile may have replaced it
 
     def _unpinned_node(self, node: MeshNode) -> Target | None:
         """No pin for this node: no session (H1), and one warning per node."""
