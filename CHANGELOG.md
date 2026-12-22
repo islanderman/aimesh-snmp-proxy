@@ -6,6 +6,12 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `per_node` mode: the warning for a node without a pinned certificate says whether the node gets
+  no session or keeps its live session, and at which host. Before, it said the session was skipped,
+  even when the node kept it.
+
 ## [0.3.1] - 2026-12-21
 
 ### Fixed

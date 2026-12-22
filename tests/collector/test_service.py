@@ -34,7 +34,7 @@ from aimesh_snmp_proxy.config import (
     load_node_pin,
     load_secrets,
 )
-from aimesh_snmp_proxy.logsafe import SecretStr
+from aimesh_snmp_proxy.logsafe import SecretStr, redact
 from aimesh_snmp_proxy.profiles import PROFILES
 
 ROOT = "00:00:5e:00:53:01"
@@ -1308,6 +1308,50 @@ def test_a_node_that_leaves_its_ip_matched_leaf_pin_warns_once_and_keeps_its_ses
     node_router, kept = run(scenario())
     assert caplog.text.count("no pinned certificate") == 1  # once, not every tick
     assert kept  # no pin at the new IP, so no session there: the one it has stays
+    assert len(node_router.logins()) == 1
+
+
+def test_an_unpinned_node_warning_says_whether_it_keeps_its_session(
+    mock_router, make_collector, mesh3, write_file, old_node_cert, caplog
+):
+    # NODE's leaf pin matches it by its old IP; WIRED has no pin at all.
+    leaf = load_node_pin(write_file("node-old-ip.pem", old_node_cert.cert_pem, 0o644))
+
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, "127.0.0.1")) as root_router,
+            mock_router(cert=old_node_cert) as node_router,
+        ):
+            collector = make_collector(
+                root_router,
+                settings=per_node(),
+                overrides=Overrides([OverrideRule("127.0.0.1", pin=leaf)]),
+                node_port=node_router.port,
+            )
+            with caplog.at_level(logging.WARNING):
+                await polled(collector)
+                seen = len(node_router.seen)
+                node_at(root_router.fixture, NEW_IP)  # off the IP its pin matches
+                await polled(collector, times=2)
+            served = len(node_router.seen) > seen
+            await collector.shutdown()
+            return node_router, served
+
+    node_router, served = run(scenario())
+    # As the journal shows them: the log filter masks each MAC's device half
+    # (an earlier test's setup_logging also leaves it on pytest's handler).
+    warned = [
+        (r.levelname, redact(r.getMessage()))
+        for r in caplog.records
+        if r.getMessage().startswith("per_node:")
+    ]
+    expected = [
+        f"per_node: no pinned certificate for node {WIRED}; it gets no session",
+        f"per_node: no pinned certificate for node {NODE}; "
+        "it keeps its session at 127.0.0.1",
+    ]
+    assert warned == [("WARNING", redact(text)) for text in expected]
+    assert served  # that session still polls the node at its old IP
     assert len(node_router.logins()) == 1
 
 

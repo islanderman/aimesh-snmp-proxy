@@ -851,13 +851,24 @@ class Collector:
         return self._node_sessions[mac]  # a renewal meanwhile may have replaced it
 
     def _unpinned_node(self, node: MeshNode) -> Target | None:
-        """No pin for this node: no session (H1), and one warning per node."""
+        """No pin for this node: no new session (H1). One warning per node
+        says whether a session it already has stays, and at which host.
+        """
         if node.mac not in self._warned_unpinned:
             self._warned_unpinned.add(node.mac)
-            _LOG.warning(
-                "per_node: no pinned certificate for node %s; its session is skipped",
-                node.mac,
-            )
+            session = self._node_sessions.get(node.mac)
+            if session is None:
+                _LOG.warning(
+                    "per_node: no pinned certificate for node %s; it gets no session",
+                    node.mac,
+                )
+            else:
+                _LOG.warning(
+                    "per_node: no pinned certificate for node %s; "
+                    "it keeps its session at %s",
+                    node.mac,
+                    session.target.host,
+                )
         return None
 
     def _pinned_node(self, node: MeshNode) -> Target | None:
