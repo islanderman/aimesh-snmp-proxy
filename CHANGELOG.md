@@ -6,6 +6,8 @@ All notable changes to this project are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-21
+
 ### Fixed
 
 - `per_node` mode: the warning for a node without a pinned certificate says whether the node gets
