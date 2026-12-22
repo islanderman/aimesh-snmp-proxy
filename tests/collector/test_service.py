@@ -882,6 +882,19 @@ def routed(pin, routers):
     return node_target
 
 
+def pinned_routed(collector, routers):
+    """``collector``'s own node target (its pin, the root's live password),
+    dialed at the mock router for the node's IP."""
+
+    def node_target(node):
+        target, router = collector._pinned_node(node), routers.get(node.ip)
+        if target is None or router is None:
+            return None
+        return replace(target, host=router.host, port=router.port)
+
+    return node_target
+
+
 def test_a_node_whose_ip_changes_is_polled_at_the_new_one(
     mock_router, make_collector, mesh3, pin
 ):
@@ -1039,6 +1052,69 @@ def test_a_renewal_after_an_ip_change_ends_with_the_session_at_the_new_ip(
     assert target.port == new_router.port
     assert (len(old_router.logins()), len(new_router.logins())) == (1, 1)
     assert old_router.tokens == set()  # the renewal logged it out
+
+
+def test_a_node_that_moves_during_a_renewal_moves_after_it_with_the_new_password(
+    mock_router, make_collector, mesh3, pin, password_file
+):
+    rotated = "new-password-77"
+
+    async def scenario():
+        async with (
+            mock_router(node_at(mesh3, OLD_IP)) as root_router,
+            mock_router() as old_router,
+            mock_router() as new_router,
+        ):
+            collector = make_collector(root_router, settings=per_node(), node_pin=pin)
+            collector._node_target = pinned_routed(
+                collector, {OLD_IP: old_router, NEW_IP: new_router}
+            )
+            await polled(collector)
+            old = collector._node_sessions[NODE]
+            for router in (root_router, old_router, new_router):
+                router.password = rotated  # changed on the mesh, then SIGHUP
+            password_file.write_text(rotated + "\n")
+            node_at(root_router.fixture, NEW_IP)
+            await collector.topology()
+            live_at_login = []
+            login = new_router._login
+
+            def watched_login(body):
+                live_at_login.append(set(old_router.tokens))
+                return login(body)
+
+            new_router._login = watched_login
+            release = asyncio.Event()
+
+            async def running_job():  # holds the renewal in the old session's retire
+                async with old.use():
+                    await release.wait()
+
+            job = asyncio.create_task(running_job())
+            renewal = asyncio.create_task(collector.reload("SIGHUP"))
+            await wait_for(lambda: collector._renewing)
+            tick = asyncio.create_task(collector.detail_node(NODE))
+            await asyncio.wait([tick], timeout=1)
+            held = collector._node_sessions.get(NODE), collector._moving.get(NODE)
+            live = [s for s in held if s is not None and not s.closed]
+            during = tick.done(), len(live), live[0] is old
+            release.set()
+            await asyncio.gather(job, renewal, tick)
+            await collector.detail_node(NODE)  # the next tick moves it
+            session, tokens = collector._node_sessions[NODE], set(new_router.tokens)
+            await collector.shutdown()
+            return old, during, session, tokens, live_at_login, old_router, new_router
+
+    old, during, session, tokens, live_at_login, old_router, new_router = run(
+        scenario()
+    )
+    assert during == (True, 1, True)  # skipped at once: no move, one open session
+    assert session.target.port == new_router.port
+    assert session.target.password.get_secret_value() == rotated
+    assert session.guard is old.guard
+    assert len(tokens) == 1  # its login at the new IP took the new password
+    assert live_at_login == [set()]  # after the renewal logged the old one out
+    assert len(old_router.logins()) == 1
 
 
 def test_a_network_backoff_at_the_old_ip_does_not_delay_the_new_one(
